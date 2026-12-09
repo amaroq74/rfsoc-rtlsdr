@@ -1,0 +1,19 @@
+# systemd unit for the board. Install with:
+#   sudo cp rtlsdr.service /etc/systemd/system/ && sudo systemctl daemon-reload
+#   sudo systemctl enable --now rtlsdr
+# Runs through a login shell so the PYNQ venv and XRT environment from
+# /etc/profile.d are set up exactly as for an interactive root session.
+[Unit]
+Description=RFSoC virtual RTL-SDR (rtl_tcp) server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/xilinx/rfsoc-rtlsdr
+ExecStart=/bin/bash -lc 'exec python3 /home/xilinx/rfsoc-rtlsdr/rtlsdr_server.py --bit /home/xilinx/rfsoc-rtlsdr/rtlsdr.bit --pool-port 1250'
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
