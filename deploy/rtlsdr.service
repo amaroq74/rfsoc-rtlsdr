@@ -11,7 +11,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/home/xilinx/rfsoc-rtlsdr
-ExecStart=/bin/bash -lc 'exec python3 /home/xilinx/rfsoc-rtlsdr/rtlsdr_server.py --bit /home/xilinx/rfsoc-rtlsdr/rtlsdr.bit --pool-port 1250'
+ExecStart=/bin/bash -lc 'exec python3 /home/xilinx/rfsoc-rtlsdr/rtlsdr_server.py --bit /home/xilinx/rfsoc-rtlsdr/rtlsdr.bit --pool-port 1250 --ppm 9.85 --adc-atten-db 30'
 Restart=on-failure
 RestartSec=5
 

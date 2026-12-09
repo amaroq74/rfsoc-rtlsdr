@@ -28,6 +28,18 @@ CH_GAIN, CH_GAIN_SHIFT, CH_BYTES, CH_CLIP, CH_DROP, CH_OVERRUN = 0x10, 0x14, 0x1
 ID_MAGIC = 0x52544C53
 
 
+def detect_adc(ol):
+    """Find which front-panel ADC the loaded overlay was built for, from the
+    RF data converter's parameters in the .hwh."""
+    params = ol.ip_dict["rfdc"].get("parameters", {})
+    slices = {"A": "22", "B": "20", "C": "02", "D": "00"}
+    found = [n for n, sl in slices.items()
+             if str(params.get(f"C_ADC_Slice{sl}_Enable", "")).lower() == "true"]
+    if len(found) != 1:
+        raise RuntimeError(f"expected exactly one enabled ADC in the overlay, found {found or 'none'}")
+    return found[0], PynqBackend.ADC_MAP[found[0]]
+
+
 class ChannelRegs:
     """Register values for one channel, computed by the server."""
 
@@ -43,9 +55,10 @@ class ChannelRegs:
 class PynqBackend:
     """Real hardware via PYNQ."""
 
-    ADC_TILE, ADC_BLOCK = 2, 0        # 4x2 front-panel "ADC B" = tile 226, VIN2_01 (ADC A = 2, 1)
+    # (tile index, block) for each 4x2 front-panel input, from the schematic.
+    ADC_MAP = {"A": (2, 1), "B": (2, 0), "C": (0, 1), "D": (0, 0)}
 
-    def __init__(self, bitfile, ring_log2=21, nco_mhz=983.04, init_clocks=True):
+    def __init__(self, bitfile, ring_log2=21, nco_mhz=983.04, init_clocks=True, adc_atten_db=None):
         import pynq
         import xrfclk
         import xrfdc
@@ -54,20 +67,33 @@ class PynqBackend:
         self.ring_size = 1 << ring_log2
         self.nco_hz = nco_mhz * 1e6
 
+        # Same order as the PYNQ base overlay, which gets the sample clock
+        # right on this board: load the bitstream, then program the LMK/LMX,
+        # then re-run the ADC tile's PLL configuration so it locks to the
+        # 491.52 MHz reference. Programming the clocks before the download
+        # coincided with a tuning error of a few hundred kHz that changed on
+        # every start; the base overlay's order is known to work on this board.
+        log.info("loading overlay %s", bitfile)
+        self.ol = pynq.Overlay(bitfile)
+
+        self.adc_name, (self.ADC_TILE, self.ADC_BLOCK) = detect_adc(self.ol)
+        log.info("overlay uses ADC %s (tile index %d, block %d)", self.adc_name, self.ADC_TILE, self.ADC_BLOCK)
+        tile = self.ol.rfdc.adc_tiles[self.ADC_TILE]
+        blk = tile.blocks[self.ADC_BLOCK]
+
         if init_clocks:
             log.info("programming LMK/LMX (245.76 / 491.52 MHz)")
             xrfclk.set_ref_clks(lmk_freq=245.76, lmx_freq=491.52)
             time.sleep(0.5)
-
-        log.info("loading overlay %s", bitfile)
-        self.ol = pynq.Overlay(bitfile)
-
-        tile = self.ol.rfdc.adc_tiles[self.ADC_TILE]
-        blk = tile.blocks[self.ADC_BLOCK]
         try:
-            tile.StartUp()
-        except Exception as e:                       # pragma: no cover
-            log.warning("tile StartUp: %s", e)
+            tile.DynamicPLLConfig(1, 491.52, 4915.2)   # internal PLL, 491.52 MHz ref, 4.9152 GSPS
+            time.sleep(0.6)
+        except Exception as e:                         # pragma: no cover
+            log.warning("tile DynamicPLLConfig: %s", e)
+            try:
+                tile.StartUp()
+            except Exception as e2:
+                log.warning("tile StartUp: %s", e2)
         lock = tile.PLLLockStatus
         log.info("ADC tile %d PLL lock status %s (2 = locked)", self.ADC_TILE, lock)
         if lock != 2:
@@ -85,6 +111,13 @@ class PynqBackend:
             "PhaseOffset": 0.0,
         }
         blk.UpdateEvent(xrfdc.EVENT_MIXER)
+        self._blk = blk
+        if adc_atten_db is not None:
+            self.set_adc_attenuation(adc_atten_db)
+        try:
+            log.info("RF-ADC attenuator (DSA): %.1f dB", blk.DSA["Attenuation"])
+        except Exception as e:                       # pragma: no cover
+            log.warning("could not read RF-ADC DSA: %s", e)
         tile.SetupFIFO(True)
 
         ip = self.ol.ip_dict["rtlsdr"]
@@ -99,8 +132,14 @@ class PynqBackend:
         # buffers are non-cacheable, so the CPU sees the PL's writes directly.
         self.buf = pynq.allocate(shape=(self.nch << ring_log2,), dtype=np.uint8)
         self._cacheable = bool(getattr(self.buf, "cacheable", False))
+        self._partial_sync = None
         if self._cacheable:
-            log.warning("ring buffer is cacheable; invalidating before every read (slower)")
+            try:
+                import pyxrt
+                self._partial_sync = pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE
+                log.info("ring buffer may be cached; invalidating only the bytes read")
+            except Exception:
+                log.warning("ring buffer may be cached; invalidating the whole buffer per read (slower)")
         pa = self.buf.physical_address
         log.info("ring buffers at %#x, %d KiB per channel", pa, self.ring_size // 1024)
 
@@ -111,6 +150,13 @@ class PynqBackend:
         for ch in range(self.nch):
             self.mmio.write(CH_BASE + CH_STRIDE * ch + CH_CTRL, 0)
         self.mmio.write(REG_CTRL, 1)
+
+    def set_adc_attenuation(self, db):
+        """RF-ADC input attenuator (Gen 3 DSA): 0 to 27 dB, attenuation only.
+        DisableRTS=1 so the (unused) real-time DSA pins can't override it."""
+        db = max(0.0, min(27.0, float(db)))
+        self._blk.DSA = {"DisableRTS": 1, "Attenuation": db}
+        log.info("RF-ADC attenuator set to %.1f dB", db)
 
     def _ch(self, ch, reg):
         return CH_BASE + CH_STRIDE * ch + reg
@@ -139,7 +185,15 @@ class PynqBackend:
         pos+n <= size)."""
         base = ch << self.ring_log2
         if self._cacheable:
-            self.buf.invalidate()
+            if self._partial_sync is not None:
+                try:
+                    self.buf.bo.sync(self._partial_sync, n, base + pos)
+                except Exception as e:
+                    log.warning("partial cache invalidate failed (%s); using whole-buffer invalidate", e)
+                    self._partial_sync = None
+                    self.buf.invalidate()
+            else:
+                self.buf.invalidate()
         return memoryview(self.buf)[base + pos:base + pos + n]
 
     def stats(self, ch):
@@ -204,7 +258,7 @@ class SimBackend:
     def _synth(self, ch, regs, n):
         fs = D.FS_IQ / D.FIXED_DECIM / regs.cic_rate
         pinc = regs.phase_inc - (1 << 32) if regs.phase_inc >= 1 << 31 else regs.phase_inc
-        if regs.conj:
+        if getattr(regs, "neg_offset", regs.conj):
             pinc = -pinc
         f_tuned = self.nco_hz + pinc / 2 ** 32 * D.FS_IQ
         t = ((self.t[ch] + np.arange(n)) / fs)

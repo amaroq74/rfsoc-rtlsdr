@@ -18,6 +18,7 @@ import logging
 import os
 import struct
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ddc_math as D                       # noqa: E402
@@ -27,6 +28,7 @@ log = logging.getLogger("rtlsdr")
 
 TUNER_R820T = 5
 CHUNK = 64 * 1024            # max bytes per socket write
+MIN_CHUNK = 16 * 1024        # wait for at least this much before sending (batches small bursts)
 POLL_S = 0.004               # ring poll interval when idle
 
 CMD_NAMES = {1: "freq", 2: "rate", 3: "gain_mode", 4: "gain", 5: "ppm", 6: "if_gain",
@@ -55,18 +57,22 @@ class Channel:
     def regs(self):
         a = self.args
         r, actual = D.cic_rate_for(self.rate)
-        f = self.freq * (1 + self.ppm * 1e-6)
+        f = self.freq * (1 + (self.ppm + getattr(a, "ppm", 0.0)) * 1e-6)
         lo, hi = D.tuning_range(self.be.nco_hz, actual)
         if not lo <= f <= hi:
             log.warning("ch%d: %.3f MHz outside %.1f-%.1f MHz, clamping",
                         self.idx, f / 1e6, lo / 1e6, hi / 1e6)
             f = min(max(f, lo), hi)
         off = f - self.be.nco_hz
-        if a.invert_spectrum:
+        neg = bool(a.invert_spectrum)       # mirror around the RFDC centre (move the tuning)
+        if neg:
             off = -off
+        conj = neg != bool(getattr(a, "swap_iq", False))   # --swap-iq: mirror each channel's output only
         gain_db = (self.gain_tenths / 10.0 if self.manual_gain else a.auto_gain_db) + a.gain_offset_db
         g, gs = D.gain_regs(D.gain_db_to_linear(gain_db), r)
-        return ChannelRegs(D.phase_inc_for(off), r, g, gs, conj=a.invert_spectrum), actual
+        regs = ChannelRegs(D.phase_inc_for(off), r, g, gs, conj=conj)
+        regs.neg_offset = neg
+        return regs, actual
 
     def apply(self):
         regs, actual = self.regs()
@@ -88,6 +94,7 @@ class Channel:
             self.manual_gain = bool(param)
         elif cmd == 4:
             self.gain_tenths = sparam
+            self.manual_gain = True       # some clients (gqrx) set gain without sending gain mode
         elif cmd == 5:
             self.ppm = sparam
         elif cmd == 8:
@@ -96,11 +103,17 @@ class Channel:
         elif cmd == 13:
             if 0 <= param < len(D.R820T_GAINS):
                 self.gain_tenths = D.R820T_GAINS[param]
+                self.manual_gain = True
         else:
             log.debug("ch%d: ignoring %s(%d)", self.idx, CMD_NAMES.get(cmd, cmd), sparam)
             return
         log.debug("ch%d: %s = %d", self.idx, CMD_NAMES.get(cmd, cmd), sparam)
         self.apply()
+        if cmd in (3, 4, 8, 13):
+            a = self.args
+            g = (self.gain_tenths / 10.0 if self.manual_gain else a.auto_gain_db) + a.gain_offset_db
+            log.info("ch%d: digital gain now %.1f dB (%s)", self.idx, g,
+                     "client %.1f dB + offset" % (self.gain_tenths / 10.0) if self.manual_gain else "auto + offset")
 
     # -------------------------------------------------------------- client
     async def serve(self, reader, writer):
@@ -141,10 +154,36 @@ class Channel:
             b = await reader.readexactly(5)
             self.command(b[0], int.from_bytes(b[1:5], "big"))
 
+    def report(self, data, nbytes, dt):
+        """Periodic health line (with -v): data rate and sample statistics."""
+        import numpy as np
+        a = np.frombuffer(data, dtype=np.uint8).astype(np.float32) - 127.5
+        i, q = a[0::2], a[1::2]
+        rms = float(np.sqrt(np.mean(i * i + q * q)))
+        clipped = float(np.mean((np.abs(i) > 126) | (np.abs(q) > 126))) * 100
+        st = self.be.stats(self.idx)
+        log.info("ch%d: %.3f MS/s  I mean %+.1f  Q mean %+.1f  rms %.1f counts  "
+                 "min/max %d/%d  clipped %.1f%%  [hw clip=%d drop=%d axi_err=%d]",
+                 self.idx, nbytes / 2 / dt / 1e6, float(i.mean()), float(q.mean()), rms,
+                 int(a.min() + 127.5), int(a.max() + 127.5), clipped,
+                 st["clip"], st["drop"], st["axi_err"])
+        if rms < 0.6:
+            log.warning("ch%d: output is (nearly) constant: no ADC signal reaching this channel, "
+                        "or digital gain far too low", self.idx)
+
     async def stream(self, writer):
         size = self.be.ring_size
         rd = 0
+        t_rep, n_rep, last = time.monotonic(), 0, b""
         while True:
+            now = time.monotonic()
+            if self.args.stats and now - t_rep >= self.args.stats:
+                if n_rep == 0:
+                    log.warning("ch%d: no data from the FPGA in %.0f s (BYTE_COUNT=%d)",
+                                self.idx, now - t_rep, self.be.byte_count(self.idx))
+                else:
+                    self.report(last, n_rep, now - t_rep)
+                t_rep, n_rep = now, 0
             if self.resync:
                 self.resync = False
                 rd = self.be.byte_count(self.idx)
@@ -154,14 +193,22 @@ class Channel:
                 log.warning("ch%d: client too slow, skipping %d bytes", self.idx, avail)
                 rd = (cnt - CHUNK) & 0xFFFFFFFF
                 continue
-            if avail == 0:
+            if avail < MIN_CHUNK:
+                # The FPGA adds 256 bytes every few tens of microseconds, so
+                # "no data" almost never happens on hardware. Always sleep
+                # here: it batches the data and, crucially, lets the command
+                # reader task run (StreamWriter.drain() does not yield).
                 await asyncio.sleep(POLL_S)
                 continue
             pos = rd % size
             n = min(avail, CHUNK, size - pos)
-            writer.write(bytes(self.be.read(self.idx, pos, n)))   # copy: ring keeps moving
+            data = bytes(self.be.read(self.idx, pos, n))   # copy: ring keeps moving
+            writer.write(data)
             rd = (rd + n) & 0xFFFFFFFF
+            n_rep += n
+            last = data
             await writer.drain()
+            await asyncio.sleep(0)       # never starve the command reader
 
 
 async def main_async(args, backend):
@@ -199,11 +246,22 @@ def main():
     ap.add_argument("--channels", type=int, default=0, help="limit number of channels served")
     ap.add_argument("--ring-log2", type=int, default=21, help="log2 bytes per channel ring (21 = 2 MiB)")
     ap.add_argument("--nco-mhz", type=float, default=983.04, help="RFDC coarse NCO (centre of tuning range)")
-    ap.add_argument("--invert-spectrum", action="store_true", help="flip spectrum if tones appear mirrored")
-    ap.add_argument("--gain-offset-db", type=float, default=10.0,
+    ap.add_argument("--invert-spectrum", action="store_true",
+                    help="mirror around the RF converter centre (stations missing entirely)")
+    ap.add_argument("--ppm", type=float, default=0.0,
+                    help="board reference correction in ppm, applied to every channel "
+                         "(on top of any correction the client sends)")
+    ap.add_argument("--swap-iq", action="store_true",
+                    help="mirror each channel around its own centre (stations found, but at a "
+                         "frequency offset that changes with the client's tuning)")
+    ap.add_argument("--gain-offset-db", type=float, default=30.0,
                     help="digital gain added to the client's gain setting")
-    ap.add_argument("--auto-gain-db", type=float, default=30.0, help="gain used when client selects auto gain")
+    ap.add_argument("--auto-gain-db", type=float, default=45.0, help="gain used when client selects auto gain")
+    ap.add_argument("--adc-atten-db", type=float, default=None,
+                    help="RF-ADC input attenuator, 0-27 dB (shared by all channels; default: leave as is)")
     ap.add_argument("--no-clock-init", action="store_true", help="skip LMK/LMX programming")
+    ap.add_argument("--stats", type=float, default=0,
+                    help="log data rate and signal statistics per channel every N seconds")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 
@@ -211,7 +269,8 @@ def main():
                         format="%(asctime)s %(name)s %(levelname)s %(message)s")
     if args.backend == "pynq":
         from backends import PynqBackend
-        backend = PynqBackend(args.bit, args.ring_log2, args.nco_mhz, not args.no_clock_init)
+        backend = PynqBackend(args.bit, args.ring_log2, args.nco_mhz, not args.no_clock_init,
+                              args.adc_atten_db)
     else:
         from backends import SimBackend
         backend = SimBackend(8, args.ring_log2, args.nco_mhz)
