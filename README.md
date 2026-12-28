@@ -13,6 +13,8 @@ ADC B ─ RF-ADC 4.9152 GSPS ─ RFDC fine NCO (983.04 MHz), real→I/Q, ÷2 ─
 PS: rtlsdr_server.py polls the ring byte counters and streams each ring to its rtl_tcp client (ports 1234–1241)
 ```
 
+See the [project page](https://n6amq.com/rfsoc-rtlsdr/) for a write-up with photos of the hardware.
+
 ## Status: what has and has not been verified
 
 | Piece | Status |
